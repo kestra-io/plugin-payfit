@@ -87,7 +87,19 @@ public class AccessToken extends Task implements RunnableTask<AccessToken.Output
     @PluginProperty(group = "connection")
     private Property<String> oauthUrl = Property.ofValue(PayfitClient.DEFAULT_OAUTH_URL);
 
-    @Schema(title = "HTTP client options")
+    @Schema(
+        title = "HTTP client options",
+        description = """
+            Optional HTTP client configuration (timeouts, proxy, retry) applied to PayFit requests. Set `options.retry` \
+            to customize the retry policy; when it is unset, an exponential policy is used (200 ms, doubling, capped at \
+            2 s, up to 5 attempts within 30 s). User-set `retryOnStatusCodesByMethod`, `retryOnStatusCodes` and \
+            `retryableTransportFailureMethods` are kept; unset ones default to retrying `GET`, `PUT`, `PATCH` and \
+            `DELETE` on 408, 425, 429 or any 5xx except 501, retrying `POST` on 429 only, and retrying a transport \
+            failure for every method except `POST`. Two notes on the retry now being run by Kestra's HTTP client: a \
+            read timeout is no longer retried (only connection resets and other socket failures are), and the plugin no \
+            longer adds its own wait on a `Retry-After` header (Kestra's HTTP client still honors it once on a 429 or \
+            503)."""
+    )
     private HttpConfiguration options;
 
     @Override
