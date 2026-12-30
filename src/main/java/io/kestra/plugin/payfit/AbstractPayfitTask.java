@@ -57,7 +57,7 @@ public abstract class AbstractPayfitTask extends Task {
 
     @Schema(
         title = "HTTP client options",
-        description = "Optional HTTP client configuration applied to PayFit requests."
+        description = "Optional HTTP client configuration applied to PayFit requests. Set `options.retry` to customize the retry policy; by default, requests use exponential backoff (200 ms initial, 2 s max, 5 attempts, 30 s max duration) with `POST` retrying only `429`."
     )
     private HttpConfiguration options;
 

@@ -2,7 +2,6 @@ package io.kestra.plugin.payfit.client;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
-import java.net.SocketTimeoutException;
 import java.net.URI;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
@@ -24,10 +23,11 @@ import io.kestra.core.http.client.HttpClient;
 import io.kestra.core.http.client.HttpClientException;
 import io.kestra.core.http.client.HttpClientResponseException;
 import io.kestra.core.http.client.configurations.HttpConfiguration;
+import io.kestra.core.models.property.Property;
+import io.kestra.core.models.tasks.retrys.AbstractRetry;
 import io.kestra.core.models.tasks.retrys.Exponential;
 import io.kestra.core.runners.RunContext;
 import io.kestra.core.serializers.JacksonMapper;
-import io.kestra.core.utils.RetryUtils;
 import io.kestra.plugin.payfit.model.Company;
 
 /**
@@ -77,7 +77,56 @@ public final class PayfitClient implements AutoCloseable {
         this.configuredCompanyId = blankToNull(companyId);
         this.baseUrl = stripTrailingSlash(baseUrl == null || baseUrl.isBlank() ? DEFAULT_BASE_URL : baseUrl);
         this.oauthUrl = stripTrailingSlash(oauthUrl == null || oauthUrl.isBlank() ? DEFAULT_OAUTH_URL : oauthUrl);
-        this.options = options;
+        this.options = withDefaultRetryPolicy(options);
+    }
+
+    private static final List<Integer> RETRIABLE_STATUS_CODES = List.of(408, 425, 429, 500, 502, 503, 504);
+    private static final List<Integer> POST_RETRIABLE_STATUS_CODES = List.of(429);
+    private static final List<String> TRANSPORT_RETRIABLE_METHODS = List.of("GET", "HEAD", "PUT", "PATCH", "DELETE", "OPTIONS");
+
+    private static HttpConfiguration withDefaultRetryPolicy(HttpConfiguration userOptions) {
+        var builder = userOptions != null ? userOptions.toBuilder() : HttpConfiguration.builder();
+        var defaults = HttpConfiguration.builder().build();
+
+        if (userOptions == null || isUnsetRetry(userOptions.getRetry(), defaults.getRetry())) {
+            builder.retry(
+                Exponential.builder()
+                    .delayFactor(2.0)
+                    .interval(Duration.ofMillis(200))
+                    .maxInterval(Duration.ofSeconds(2))
+                    .maxAttempts(5)
+                    .maxDuration(Duration.ofSeconds(30))
+                    .build()
+            );
+        }
+        if (userOptions == null || userOptions.getRetryOnStatusCodes() == null || userOptions.getRetryOnStatusCodes().equals(defaults.getRetryOnStatusCodes())) {
+            builder.retryOnStatusCodes(Property.ofValue(RETRIABLE_STATUS_CODES));
+        }
+        if (userOptions == null || userOptions.getRetryOnStatusCodesByMethod() == null || userOptions.getRetryOnStatusCodesByMethod().equals(defaults.getRetryOnStatusCodesByMethod())) {
+            builder.retryOnStatusCodesByMethod(Property.ofValue(Map.of(
+                "GET", RETRIABLE_STATUS_CODES,
+                "HEAD", RETRIABLE_STATUS_CODES,
+                "POST", POST_RETRIABLE_STATUS_CODES,
+                "PUT", RETRIABLE_STATUS_CODES,
+                "PATCH", RETRIABLE_STATUS_CODES,
+                "DELETE", RETRIABLE_STATUS_CODES
+            )));
+        }
+        if (userOptions == null || userOptions.getRetryableTransportFailureMethods() == null || userOptions.getRetryableTransportFailureMethods().equals(defaults.getRetryableTransportFailureMethods())) {
+            builder.retryableTransportFailureMethods(Property.ofValue(TRANSPORT_RETRIABLE_METHODS));
+        }
+        return builder.build();
+    }
+
+    private static boolean isUnsetRetry(AbstractRetry retry, AbstractRetry coreDefault) {
+        if (retry == null) {
+            return true;
+        }
+        return retry instanceof Exponential e && coreDefault instanceof Exponential d
+            && Objects.equals(e.getInterval(), d.getInterval())
+            && Objects.equals(e.getMaxInterval(), d.getMaxInterval())
+            && Objects.equals(e.getDelayFactor(), d.getDelayFactor())
+            && Objects.equals(e.getMaxAttempts(), d.getMaxAttempts());
     }
 
     public String companyId() {
@@ -227,7 +276,7 @@ public final class PayfitClient implements AutoCloseable {
 
     private JsonNode send(String method, URI uri, Object body, Map<String, String> headers, boolean bearer, boolean formEncoded) {
         try {
-            String raw = this.<String>retry().runRetryIf(t -> retryable(method, t), () -> execute(method, uri, body, headers, bearer, formEncoded));
+            String raw = execute(method, uri, body, headers, bearer, formEncoded);
             if (raw == null || raw.isBlank()) {
                 return mapper.createObjectNode();
             }
@@ -251,7 +300,7 @@ public final class PayfitClient implements AutoCloseable {
 
     private byte[] sendBytes(String method, URI uri, Map<String, String> headers) {
         try {
-            return this.<byte[]>retry().runRetryIf(this::retryable, () -> executeBytes(method, uri, headers));
+            return executeBytes(method, uri, headers);
         } catch (PayfitException e) {
             throw e;
         } catch (RuntimeException e) {
@@ -274,22 +323,15 @@ public final class PayfitClient implements AutoCloseable {
         try (HttpClient client = new HttpClient(runContext, options)) {
             HttpResponse<String> response = client.request(request, String.class);
             return response.getBody();
-        } catch (HttpClientResponseException e) {
-            honorRetryAfter(e);
-            throw e;
         } catch (Exception e) {
-            if (e instanceof HttpClientException || e instanceof IOException || e instanceof RuntimeException) {
-                HttpClientResponseException response = find(e, HttpClientResponseException.class);
-                if (response != null) {
-                    honorRetryAfter(response);
-                }
-                if (e instanceof HttpClientException httpClientException) {
-                    throw httpClientException;
-                }
-                if (e instanceof IOException ioException) {
-                    throw ioException;
-                }
-                throw (RuntimeException) e;
+            if (e instanceof HttpClientException httpClientException) {
+                throw httpClientException;
+            }
+            if (e instanceof IOException ioException) {
+                throw ioException;
+            }
+            if (e instanceof RuntimeException runtimeException) {
+                throw runtimeException;
             }
             throw new IOException(e);
         }
@@ -309,14 +351,7 @@ public final class PayfitClient implements AutoCloseable {
                 }
             });
             return output.toByteArray();
-        } catch (HttpClientResponseException e) {
-            honorRetryAfter(e);
-            throw e;
         } catch (Exception e) {
-            HttpClientResponseException response = find(e, HttpClientResponseException.class);
-            if (response != null) {
-                honorRetryAfter(response);
-            }
             if (e instanceof HttpClientException httpClientException) {
                 throw httpClientException;
             }
@@ -357,66 +392,6 @@ public final class PayfitClient implements AutoCloseable {
             }
         }
         return builder.build();
-    }
-
-    private <T> RetryUtils.Instance<T, Exception> retry() {
-        return RetryUtils.of(
-            Exponential.builder()
-                .delayFactor(2.0)
-                .interval(Duration.ofMillis(200))
-                .maxInterval(Duration.ofSeconds(2))
-                .maxAttempts(5)
-                .maxDuration(Duration.ofSeconds(30))
-                .build(),
-            runContext.logger()
-        );
-    }
-
-    private boolean retryable(String method, Throwable throwable) {
-        if ("POST".equals(method)) {
-            // POST is not idempotent: only retry when PayFit rejected the request before handling it.
-            HttpClientResponseException response = find(throwable, HttpClientResponseException.class);
-            return response != null
-                && response.getResponse() != null
-                && response.getResponse().getStatus() != null
-                && response.getResponse().getStatus().getCode() == 429;
-        }
-        return retryable(throwable);
-    }
-
-    private boolean retryable(Throwable throwable) {
-        HttpClientResponseException response = find(throwable, HttpClientResponseException.class);
-        if (response != null) {
-            int code = response.getResponse() == null || response.getResponse().getStatus() == null
-                ? 0
-                : response.getResponse().getStatus().getCode();
-            return code == 408 || code == 425 || code == 429 || (code >= 500 && code != 501);
-        }
-        if (throwable instanceof SocketTimeoutException) {
-            return true;
-        }
-        return throwable.getCause() != null && throwable.getCause() != throwable && retryable(throwable.getCause());
-    }
-
-    private void honorRetryAfter(HttpClientResponseException exception) {
-        if (!retryable(exception) || exception.getResponse() == null || exception.getResponse().getHeaders() == null) {
-            return;
-        }
-        List<String> values = exception.getResponse().getHeaders().allValues("Retry-After");
-        if (values == null || values.isEmpty()) {
-            return;
-        }
-        try {
-            long seconds = Long.parseLong(values.getFirst().trim());
-            if (seconds > 0) {
-                Thread.sleep(Math.min(seconds, 5) * 1000L);
-            }
-        } catch (NumberFormatException ignored) {
-            // HTTP-date Retry-After is left to the exponential backoff.
-        } catch (InterruptedException interrupted) {
-            Thread.currentThread().interrupt();
-            throw new PayfitException("Interrupted while waiting for PayFit Retry-After", interrupted);
-        }
     }
 
     private PayfitException toException(HttpClientResponseException exception) {

@@ -11,11 +11,13 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.function.Executable;
 
 import io.kestra.core.exceptions.InvalidTriggerConfigurationException;
+import io.kestra.core.http.client.configurations.HttpConfiguration;
 import io.kestra.core.junit.annotations.KestraTest;
 import io.kestra.core.models.conditions.ConditionContext;
 import io.kestra.core.models.flows.Flow;
 import io.kestra.core.models.property.Property;
 import io.kestra.core.models.tasks.common.EncryptedString;
+import io.kestra.core.models.tasks.retrys.Exponential;
 import io.kestra.core.models.triggers.TriggerContext;
 import io.kestra.core.models.validations.ModelValidator;
 import io.kestra.core.runners.RunContext;
@@ -182,6 +184,31 @@ class PayfitPluginTest {
                 .build()
                 .run(runContext()));
             assertEquals(2, calls.get());
+        }
+    }
+
+    @Test
+    void customOptionsRetryOverridesDefault() throws Exception {
+        try (PayfitMockServer server = new PayfitMockServer()) {
+            AtomicInteger calls = new AtomicInteger();
+            server.handler(request -> {
+                calls.incrementAndGet();
+                return PayfitMockServer.Response.json(500, "{\"message\":\"unavailable\"}");
+            });
+            assertThrows(PayfitException.class, () -> Get.builder()
+                .apiKey(Property.ofValue("secret"))
+                .companyId(Property.ofValue("company-1"))
+                .baseUrl(Property.ofValue(server.baseUrl()))
+                .options(HttpConfiguration.builder()
+                    .retry(Exponential.builder()
+                        .interval(Duration.ofMillis(10))
+                        .maxInterval(Duration.ofMillis(20))
+                        .maxAttempts(1)
+                        .build())
+                    .build())
+                .build()
+                .run(runContext()));
+            assertEquals(1, calls.get());
         }
     }
 

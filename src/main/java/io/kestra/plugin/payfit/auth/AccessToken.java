@@ -87,7 +87,10 @@ public class AccessToken extends Task implements RunnableTask<AccessToken.Output
     @PluginProperty(group = "connection")
     private Property<String> oauthUrl = Property.ofValue(PayfitClient.DEFAULT_OAUTH_URL);
 
-    @Schema(title = "HTTP client options")
+    @Schema(
+        title = "HTTP client options",
+        description = "Optional HTTP client configuration applied to PayFit requests. Set `options.retry` to customize the retry policy; by default, requests use exponential backoff (200 ms initial, 2 s max, 5 attempts, 30 s max duration) with `POST` retrying only `429`."
+    )
     private HttpConfiguration options;
 
     @Override
